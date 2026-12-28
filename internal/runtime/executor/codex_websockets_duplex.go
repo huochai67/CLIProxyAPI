@@ -750,6 +750,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					helps.StripCodexSessionInstructionMarker(steerDoc, opts.SourceFormat)
 					if codexUseSIWCForRequest(ctx, auth, steerHeaders) {
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
+						if helps.RewriteCodexMultiAgentV2InputCompatDoc(steerDoc, streamCtx, steerHeaders, e.cfg) {
+							helps.SanitizeCodexInputItemIDsDoc(steerDoc)
+						}
 					}
 					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts, auth))
 					helps.FinalizePayloadDoc(steerCtx, steerDoc)
@@ -788,8 +791,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					metadataMu.Unlock()
 					// Control frames bypass response.create translations and built-in defaults.
-					// Except for SIWC configuration_update stripping, unknown fields and unsupported
-					// input are left to upstream validation.
+					// Except for SIWC unsupported-input normalization (configuration_update and
+					// Multi-Agent V2 agent_message), unknown fields and unsupported input are
+					// left to upstream validation.
 					if !cliproxyexecutor.WebsocketAuthEnabled(streamCtx, auth.ID) {
 						fail(fmt.Errorf("websocket credential is no longer enabled"))
 						return
@@ -1014,6 +1018,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if !establishing {
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					reporter.Upstream.ObserveWebsocket(initial.wsURL)
+					if current != nil && current.upstreamModel != "" && current.upstreamModel != req.Model {
+						reporter.SetUpstreamModel(current.upstreamModel)
+					}
 					reporter.SetCodexWebsocketMetadata(current.clientBody)
 					if automatic {
 						effortUpdate = reporter.InheritCodexEffort(sess.parentEffort(parent))
@@ -1106,6 +1113,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					eventReporter.Upstream.ObserveWebsocket(initial.wsURL)
+					if eventPrepared != nil && eventPrepared.upstreamModel != "" && eventPrepared.upstreamModel != req.Model {
+						eventReporter.SetUpstreamModel(eventPrepared.upstreamModel)
+					}
 					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
 					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
 					terminalDeliveryPending = true

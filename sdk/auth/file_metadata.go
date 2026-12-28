@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/diff"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -94,6 +95,16 @@ func OAuthFileIdentity(provider string, metadata map[string]any) (string, string
 	}
 	if email, _ := metadata["email"].(string); email != "" {
 		label = email
+	} else if provider == "codex" {
+		if siwcMap, ok := metadata["siwc"].(map[string]any); ok {
+			if siwcID, okTok := siwcMap["id_token"].(string); okTok && strings.TrimSpace(siwcID) != "" {
+				if claims, errParse := codexauth.ParseJWTToken(siwcID); errParse == nil && claims != nil {
+					if parsedEmail := strings.TrimSpace(claims.GetUserEmail()); parsedEmail != "" {
+						label = parsedEmail
+					}
+				}
+			}
+		}
 	}
 	return provider, label
 }

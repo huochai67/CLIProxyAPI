@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -29,6 +30,32 @@ func TestOAuthFileIdentity(t *testing.T) {
 				t.Fatalf("unexpected provider or label: %q, %q", provider, label)
 			}
 		})
+	}
+}
+
+func TestStandaloneSIWCMetadataAndPlan(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
+	withPlan := header + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"email":"siwc@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"team"}}`)) + ".sig"
+	withoutPlan := header + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"email":"siwc-noplan@example.com","sub":"sub-1"}`)) + ".sig"
+
+	provider, label := OAuthFileIdentity("codex", map[string]any{
+		"use_siwc": true,
+		"siwc":     map[string]any{"id_token": withPlan},
+	})
+	if provider != "codex" || label != "siwc@example.com" {
+		t.Fatalf("OAuthFileIdentity(siwc) = %q, %q, want codex, siwc@example.com", provider, label)
+	}
+
+	attrs := map[string]string{}
+	ApplyCodexPlan(map[string]any{"siwc": map[string]any{"id_token": withPlan}}, attrs)
+	if attrs["plan_type"] != "team" {
+		t.Fatalf("ApplyCodexPlan(withPlan) = %q, want team", attrs["plan_type"])
+	}
+
+	attrsNoPlan := map[string]string{}
+	ApplyCodexPlan(map[string]any{"siwc": map[string]any{"id_token": withoutPlan}}, attrsNoPlan)
+	if attrsNoPlan["plan_type"] != "" {
+		t.Fatalf("ApplyCodexPlan(withoutPlan) = %q, want empty", attrsNoPlan["plan_type"])
 	}
 }
 

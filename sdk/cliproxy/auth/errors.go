@@ -331,6 +331,10 @@ func (c *CredentialBlockingSummary) RecordCandidate(ctx context.Context, candida
 	if candidate.Disabled || candidate.Status == StatusDisabled {
 		return
 	}
+	if codexMissingOuterAccessForRequest(ctx, candidate, clientHeaders...) {
+		c.Other++
+		return
+	}
 	if codexRefreshMissingAccessForRequest(ctx, candidate, clientHeaders...) {
 		c.Other++
 		return

@@ -193,6 +193,9 @@ type Auth struct {
 	nonAuthCredentialRebindUntil time.Time `json:"-"`
 	nonQuotaCooldownUntil        time.Time `json:"-"`
 	forceCooldownSeeded          bool      `json:"-"`
+	// siwcUsageWindowStart tracks the local start of the active 5-hour
+	// Subscription Sharing (SIWC) usage window for this credential.
+	siwcUsageWindowStart time.Time `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`
@@ -1128,6 +1131,7 @@ func headerValueFromHTTPHeader(headers http.Header, name string) string {
 
 type codexClientRequestContextKey struct{}
 type codexExtraUserAgentsContextKey struct{}
+type codexOuterRequiredContextKey struct{}
 
 type codexExtraUserAgentsSnapshot struct {
 	values []string
@@ -1185,6 +1189,25 @@ func WithCodexClientRequest(ctx context.Context, isCodexClient bool) context.Con
 	return context.WithValue(ctx, codexClientRequestContextKey{}, isCodexClient)
 }
 
+// WithCodexOuterRequired records whether the request operation requires an outer
+// (non-SIWC) Codex credential, such as remote compaction or image generation.
+func WithCodexOuterRequired(ctx context.Context, required bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, codexOuterRequiredContextKey{}, required)
+}
+
+// IsCodexOuterRequired reports whether the request operation requires an outer
+// (non-SIWC) Codex credential.
+func IsCodexOuterRequired(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	required, _ := ctx.Value(codexOuterRequiredContextKey{}).(bool)
+	return required
+}
+
 // IsCodexClientRequest reports whether the request originates from a Codex client.
 func IsCodexClientRequest(ctx context.Context, clientHeaders ...http.Header) bool {
 	extra, _ := codexExtraUserAgentsSnapshotFromContext(ctx)
@@ -1220,10 +1243,18 @@ func isCodexClientRequestWithExtra(ctx context.Context, extra []string, checkGin
 }
 
 // IsCodexUseSIWCForRequest reports whether a request should use the nested SIWC credential section.
-// Requests from Codex clients ignore use_siwc and always use non-SIWC credentials.
+// Dual-token credentials ignore use_siwc for Codex clients and use their outer OAuth token.
+// Standalone SIWC-only credentials continue to serve Codex clients unless the operation itself
+// requires an outer Codex credential (e.g. remote compaction or image generation).
 func IsCodexUseSIWCForRequest(ctx context.Context, a *Auth, clientHeaders ...http.Header) bool {
 	if !IsCodexUseSIWC(a) {
 		return false
+	}
+	if IsCodexOuterRequired(ctx) {
+		return false
+	}
+	if IsCodexSIWCOnly(a) {
+		return true
 	}
 	if IsCodexClientRequest(ctx, clientHeaders...) {
 		return false
@@ -1239,6 +1270,21 @@ func SupportsCodexVideo(ctx context.Context, a *Auth, headers http.Header) bool 
 	}
 	account, _ := a.Metadata["account_id"].(string)
 	return strings.TrimSpace(account) != ""
+}
+
+// IsCodexSIWCOnly reports whether a is a standalone Codex SIWC credential
+// without an outer Codex OAuth credential or API key.
+func IsCodexSIWCOnly(a *Auth) bool {
+	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") {
+		return false
+	}
+	if !IsCodexUseSIWC(a) {
+		return false
+	}
+	return authOuterAccessToken(a) == "" &&
+		authAttribute(a, AttributeAPIKey) == "" &&
+		authMetadataString(a, "refresh_token") == "" &&
+		authMetadataString(a, "id_token") == ""
 }
 
 // OuterExpirationTime extracts the outer credential expiration timestamp, ignoring the nested "siwc" section.

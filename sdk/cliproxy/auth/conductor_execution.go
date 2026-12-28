@@ -445,6 +445,24 @@ func (m *Manager) withContinuationAuth(ctx context.Context, providers []string, 
 
 // Execute performs a non-streaming execution using the configured selector and executor.
 // It supports multiple providers for the same model and round-robins the starting provider per model.
+var responsesCompactionTriggerMarker = []byte("compaction_trigger")
+
+func hasResponsesCompactionTriggerPayload(payload []byte) bool {
+	if len(payload) == 0 || !bytes.Contains(payload, responsesCompactionTriggerMarker) {
+		return false
+	}
+	input := ojson.GetBytesNoCopy(payload, "input")
+	if !input.IsArray() {
+		return false
+	}
+	for _, item := range input.Array() {
+		if item.Get("type").String() == "compaction_trigger" {
+			return true
+		}
+	}
+	return false
+}
+
 func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
 	return strings.EqualFold(strings.TrimSpace(opts.SourceFormat.String()), "openai-image")
 }
@@ -471,12 +489,26 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 	return WithCodexClientRequest(ctx, isCodexClientRequestWithExtra(ctx, extra, attachedFromManager && checkGinOnAttach, clientHeaders...))
 }
 
+func isResponsesCompactExecutionOptions(opts cliproxyexecutor.Options) bool {
+	return strings.EqualFold(strings.TrimSpace(opts.Alt), "responses/compact")
+}
+
+func requiresOuterCodexCredential(opts cliproxyexecutor.Options) bool {
+	return isOpenAIImageExecutionOptions(opts) || isResponsesCompactExecutionOptions(opts) || hasResponsesCompactionTriggerPayload(opts.OriginalRequest)
+}
+
+func requiresOuterCodexCredentialForRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	return requiresOuterCodexCredential(opts) || hasResponsesCompactionTriggerPayload(req.Payload)
+}
+
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
-	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
+	outerRequired := requiresOuterCodexCredentialForRequest(req, opts) || IsCodexOuterRequired(ctx)
+	ctx = WithCodexOuterRequired(ctx, outerRequired)
+	ctx = m.withCodexClientRequest(ctx, outerRequired, true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	normalized := m.normalizeProviders(providers)
@@ -776,7 +808,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
 	req, opts = cliproxysession.Enrich(req, opts)
-	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers)
+	outerRequired := requiresOuterCodexCredentialForRequest(req, opts) || IsCodexOuterRequired(ctx)
+	ctx = WithCodexOuterRequired(ctx, outerRequired)
+	ctx = m.withCodexClientRequest(ctx, outerRequired, true, opts.Headers)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	normalized := m.normalizeProviders(providers)

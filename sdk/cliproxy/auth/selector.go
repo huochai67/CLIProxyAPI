@@ -1224,6 +1224,9 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true, blockReasonDisabled, time.Time{}
 	}
+	if codexMissingOuterAccessForRequest(ctx, auth, clientHeaders...) {
+		return true, blockReasonOther, time.Time{}
+	}
 	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) {
 		return true, blockReasonOther, time.Time{}
 	}
@@ -1501,6 +1504,42 @@ func sessionAffinityResultModel(res Result) string {
 }
 
 type sessionAffinityTransientAuthIDsKey struct{}
+type sessionAffinitySIWCOnlySkippedAuthIDsKey struct{}
+
+func withSessionAffinitySIWCOnlySkippedAuthIDs(ctx context.Context, authIDs map[string]struct{}) context.Context {
+	if len(authIDs) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sessionAffinitySIWCOnlySkippedAuthIDsKey{}, authIDs)
+}
+
+func sessionAffinitySIWCOnlySkippedAuthIDsFromContext(ctx context.Context) map[string]struct{} {
+	if ctx == nil {
+		return nil
+	}
+	authIDs, _ := ctx.Value(sessionAffinitySIWCOnlySkippedAuthIDsKey{}).(map[string]struct{})
+	return authIDs
+}
+
+func isSessionAffinitySIWCOnlySkipped(ctx context.Context, candidates []*Auth, authID string, headers ...http.Header) bool {
+	if authID == "" {
+		return false
+	}
+	if skipped := sessionAffinitySIWCOnlySkippedAuthIDsFromContext(ctx); len(skipped) > 0 {
+		if _, ok := skipped[authID]; ok {
+			return true
+		}
+	}
+	for _, candidate := range candidates {
+		if candidate != nil && candidate.ID == authID {
+			return codexMissingOuterAccessForRequest(ctx, candidate, headers...)
+		}
+	}
+	return false
+}
 
 func withSessionAffinityTransientAuthIDs(ctx context.Context, authIDs map[string]struct{}) context.Context {
 	if len(authIDs) == 0 {
@@ -1556,6 +1595,7 @@ const (
 type SessionTokenExpiry struct {
 	active, outer time.Time
 	useSIWC       bool
+	siwcOnly      bool
 }
 
 // SessionTokenExpiry resolves the same JWT and partition deadlines as a full
@@ -1564,7 +1604,7 @@ func (a *Auth) SessionTokenExpiry() SessionTokenExpiry {
 	active, _ := a.AccessTokenExpirationTime()
 	if IsCodexUseSIWC(a) {
 		outer, _ := a.OuterAccessTokenExpirationTime()
-		return SessionTokenExpiry{active: active, outer: outer, useSIWC: true}
+		return SessionTokenExpiry{active: active, outer: outer, useSIWC: true, siwcOnly: IsCodexSIWCOnly(a)}
 	}
 	if active.IsZero() {
 		active, _ = a.ExpirationTime()
@@ -1574,7 +1614,7 @@ func (a *Auth) SessionTokenExpiry() SessionTokenExpiry {
 
 // ForRequest selects the same partition as AccessTokenExpirationTimeForRequest.
 func (e SessionTokenExpiry) ForRequest(ctx context.Context, headers ...http.Header) time.Time {
-	if e.useSIWC && IsCodexClientRequest(ctx, headers...) {
+	if e.useSIWC && (IsCodexOuterRequired(ctx) || (!e.siwcOnly && IsCodexClientRequest(ctx, headers...))) {
 		return e.outer
 	}
 	return e.active
@@ -1594,7 +1634,7 @@ func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now
 	if host.RefreshBlocked && shouldRebindSessionAffinityOnError(auth.LastError) {
 		return SessionAllowRebind
 	}
-	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) || hasUnauthorizedAuthFailure(auth) {
+	if codexMissingOuterAccessForRequest(ctx, auth, clientHeaders...) || codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) || hasUnauthorizedAuthFailure(auth) {
 		return SessionAllowRebind
 	}
 	if expiry, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !expiry.After(now) && !expiry.IsZero() {
@@ -2343,6 +2383,23 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				entry.Infof("session-affinity: cache hit | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 			}
+		}
+		if (IsCodexOuterRequired(ctx) || requiresOuterCodexCredential(opts)) && isSessionAffinitySIWCOnlySkipped(ctx, availabilityCandidates, cachedAuthID, opts.Headers) {
+			if err != nil {
+				return nil, err
+			}
+			auth, errPickFallback := s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
+			if errPickFallback != nil || auth == nil {
+				return auth, errPickFallback
+			}
+			if opts.Metadata != nil && auth.ID != cachedAuthID {
+				opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+			}
+			// Preserve the existing session binding on the SIWC-only credential so
+			// subsequent standard /responses turns keep their affinity.
+			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
+			entry.Infof("session-affinity: bound SIWC-only auth cannot serve outer-required request, routed without rebinding | session=%s bound_auth=%s selected_auth=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, auth.ID, provider, model)
+			return auth, nil
 		}
 		if s.rebindNeverForModel(model) || (isAG && cachedCrossAccount && !aliasAffinityOnly && isAntigravityBindingProvider(cachedProvider)) {
 			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)

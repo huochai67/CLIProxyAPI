@@ -407,6 +407,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.requestAnthropicToken(c, true)
 	case "codex":
 		h.RequestCodexToken(c)
+	case "siwc", "codex-siwc":
+		h.StartSIWCLogin(c)
 	case "antigravity":
 		h.requestAntigravityToken(c, true)
 	case "kimi":

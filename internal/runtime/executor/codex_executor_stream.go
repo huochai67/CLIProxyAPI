@@ -54,7 +54,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		baseURL = "https://chatgpt.com/backend-api/codex"
 	}
 
-	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	effectiveReqModel, effectiveBaseModel, _ := resolveCodexCompactionModel(e.cfg, isCompat, req, opts, baseModel)
+
+	reporter := helps.NewExecutorUsageReporter(ctx, e, effectiveBaseModel, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
 	from := opts.SourceFormat
@@ -67,18 +69,18 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		originalPayload = opts.OriginalRequest
 	}
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
-	translateOriginal, useDocForOriginalTools := prepareCodexOriginalPayloadMode(e.cfg, e.Identifier(), baseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC)
+	translateOriginal, useDocForOriginalTools := prepareCodexOriginalPayloadMode(e.cfg, e.Identifier(), effectiveBaseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC)
 	var translateOriginalPayload []byte
 	if translateOriginal {
 		translateOriginalPayload = originalPayload
 	}
-	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
+	targetModel := resolveResponsesSignatureTargetModel(effectiveBaseModel, req, opts)
 	originalTranslated, doc, inputItems, updatesChanged, err := translateCodexRequestPairDocWithUpdateIntentContext(ctx, from, to, targetModel, translateOriginalPayload, req.Payload, true, isCompat)
 	if err != nil {
 		return nil, err
 	}
 	if translateOriginal {
-		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
+		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", effectiveBaseModel)
 	}
 	if shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, opts.Headers) {
 		if translateOriginal {
@@ -93,9 +95,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		inputItems, _ = helps.NormalizeCodexInputAudioDocWithItems(doc, inputItems)
 	}
 	normalizeCodexOutputBudgetDoc(doc)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	helps.SetStringIfDifferentDoc(doc, "model", effectiveBaseModel)
 
-	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+	thinkingReq := req
+	thinkingReq.Model = effectiveReqModel
+	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, thinkingReq, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
 	if err != nil {
 		return nil, err
 	}
@@ -104,19 +108,19 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if useDocForOriginalTools {
 		originalDoc = doc
 	}
-	requestCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
+	requestCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, e.Identifier(), effectiveBaseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
 	_ = doc.Delete("previous_response_id")
 	normalizeCodexHTTPOptionsDoc(doc, true)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	helps.SetStringIfDifferentDoc(doc, "model", effectiveBaseModel)
 	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
 	inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
 	if !useSIWC {
 		normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
 		if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
-			checkModel := req.Model
+			checkModel := effectiveReqModel
 			if strings.TrimSpace(checkModel) == "" {
-				checkModel = baseModel
+				checkModel = effectiveBaseModel
 			}
 			ensureImageGenerationToolDocWithItems(doc, inputItems, checkModel, auth, opts.Headers)
 			if !codexAuthUsesAPIKey(auth) {
@@ -124,7 +128,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 		}
 	} else {
-		inputItems, _ = applyCodexSIWCRequestBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+		inputItems, _ = applyCodexSIWCRequestBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(effectiveReqModel)})
 	}
 	normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
 	helps.NormalizeCodexToolSchemasDoc(doc)
@@ -167,7 +171,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	// The finalizer and its rule snapshot are only needed during preparation.
 	httpReq = httpReq.WithContext(ctx)
 	upstreamModel := strings.Clone(strings.TrimSpace(doc.Get("model").String()))
-	if upstreamModel != "" && upstreamModel != baseModel {
+	if upstreamModel != "" && upstreamModel != effectiveBaseModel {
 		reporter.SetUpstreamModel(upstreamModel)
 	}
 	reporter.SetTranslatedCodexRequestMetadataDoc(doc, inputItems, to.String())

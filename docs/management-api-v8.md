@@ -192,6 +192,7 @@ retain the corresponding business operation's fields.
 | `/oauth/import?provider=vertex` | POST | Import a Vertex service account using a multipart `file` upload. |
 | `/oauth/auth-url?provider=<provider>` | GET, POST | Start built-in or plugin OAuth (supports `name`/`auth_index` for targeted credential recovery and optional `verify` opt-in). |
 | `/oauth/siwc/bind` | POST | Start SIWC binding to an existing file-backed Codex OAuth credential. |
+| `/oauth/siwc/login` | POST | Start standalone SIWC login to create a file-backed SIWC-only Codex credential. |
 | `/oauth/siwc/status` | GET | Read local SIWC credential status (`off`, `valid`, or `invalid`). |
 | `/oauth/status?state=<state>` | GET | Get login status. |
 | `/oauth/session?state=<state>` | DELETE | Cancel a login session. |
@@ -344,9 +345,46 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 | `recovery_hint` | optional string | Operator guidance explaining instance-scoped OAuth recovery when `requires_sign_in` is true. |
 | `renewal_event` | optional object | Deduplicated structured event (`renewal_sign_in_required`) for terminal renewal failures. |
 
-The v0 callback and credential-list contracts are unchanged. SIWC activation,
-unbinding, and standalone SIWC credential creation are not separate management
-operations in this release.
+The v0 callback and credential-list contracts are unchanged. SIWC activation
+and unbinding are not separate management operations in this release.
+
+### Standalone Sign in with ChatGPT (SIWC) login
+
+To create a standalone SIWC-only Codex credential without an existing outer
+Codex OAuth credential (standalone file-backed mode only; Home mode is not
+supported), start a login session with:
+
+```http
+POST /v8/management/oauth/siwc/login
+Authorization: Bearer <management-key>
+Content-Type: application/json
+
+{"proxy_url":"http://127.0.0.1:7890"}
+```
+
+An empty body `{}` is also accepted when no per-account proxy is needed. The
+endpoint can also be reached via `GET/POST /v8/management/oauth/auth-url?provider=codex-siwc`
+(or `provider=siwc`). A successful start returns:
+
+```json
+{
+  "status": "ok",
+  "url": "https://auth.openai.com/api/accounts/authorize?...",
+  "state": "<random-state>",
+  "flow": "siwc_login",
+  "expires_in": 300
+}
+```
+
+Complete the flow by submitting the callback URL (containing `state`, `code`,
+and the issued `client_id`) to `POST /v8/management/oauth/callback` and polling
+`GET /v8/management/oauth/status?state=<state>` until `ok` or `error`. On
+success, a `codex-siwc-*.json` file is saved atomically under `auth-dir` and
+registered in the auth manager. Standalone SIWC credentials serve OpenAI
+Responses (HTTP/SSE and WebSocket) requests and are automatically skipped for
+requests that require outer ChatGPT Codex OAuth tokens (Codex CLI clients,
+remote compaction `/responses/compact`, OpenAI Images endpoints, and ChatGPT
+Alpha Search).
 
 ## Session affinity release
 

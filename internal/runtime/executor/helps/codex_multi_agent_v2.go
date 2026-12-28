@@ -37,6 +37,13 @@ func RewriteCodexMultiAgentV2InputDoc(doc *ojson.Doc, ctx context.Context, heade
 	return multiagentv2.RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg)
 }
 
+// RewriteCodexMultiAgentV2InputCompatDoc unconditionally converts Codex
+// Multi-Agent V2 agent_message items into portable Responses message/user input
+// and strips non-standard collaboration metadata in place on doc.
+func RewriteCodexMultiAgentV2InputCompatDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, cfg *config.Config) bool {
+	return multiagentv2.RewriteCodexMultiAgentV2InputDoc(doc, ctx, headers, cfg, true)
+}
+
 // RewriteCodexOrphanDelegationInput converts orphan Codex delegation outputs into
 // standard user messages when orphan delegation compatibility is enabled and the
 // request carries the X-Openai-Subagent: collab_spawn header.

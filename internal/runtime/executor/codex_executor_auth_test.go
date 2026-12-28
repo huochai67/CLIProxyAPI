@@ -1768,9 +1768,10 @@ func TestCodexExecutorCodexClientIgnoresUseSIWC(t *testing.T) {
 				t.Fatalf("wsHandshakes = %v, want [Bearer siwc-token-must-not-be-used, Bearer outer-non-siwc-token]", wsHandshakes)
 			}
 
-			// 6. Missing non-SIWC access_token on a use_siwc=true credential must fail closed (401) for Codex clients and never fall back to SIWC.
+			// 6. Missing non-SIWC access_token on a dual-token use_siwc=true credential must fail closed (401) for Codex clients and never fall back to SIWC.
 			authMissingOuter := authDefaultBase.Clone()
 			delete(authMissingOuter.Metadata, "access_token")
+			authMissingOuter.Metadata["refresh_token"] = "outer-non-siwc-refresh"
 			if _, errMissingOuter := executor.Execute(ctxRT, authMissingOuter, cliproxyexecutor.Request{
 				Model:   "gpt-5.4",
 				Payload: []byte(`{"model":"gpt-5.4","input":[]}`),
@@ -1778,7 +1779,32 @@ func TestCodexExecutorCodexClientIgnoresUseSIWC(t *testing.T) {
 				SourceFormat: sdktranslator.FormatOpenAIResponse,
 				Headers:      headers,
 			}); errMissingOuter == nil {
-				t.Fatal("expected Codex client request to fail when outer non-SIWC access_token is missing")
+				t.Fatal("expected Codex client request to fail when outer non-SIWC access_token is missing on a dual-token credential")
+			}
+
+			// 7. Standalone SIWC-only credential (no outer OAuth tokens) serves Codex client standard requests via SIWC,
+			// while outer-required operations (e.g. remote compaction / images) still fail closed (401).
+			authSIWCOnly := authDefaultBase.Clone()
+			delete(authSIWCOnly.Metadata, "access_token")
+			delete(authSIWCOnly.Metadata, "refresh_token")
+			delete(authSIWCOnly.Metadata, "id_token")
+			if _, errSIWCOnly := executor.Execute(ctxRT, authSIWCOnly, cliproxyexecutor.Request{
+				Model:   "gpt-5.4",
+				Payload: []byte(`{"model":"gpt-5.4","input":[]}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAIResponse,
+				Headers:      headers,
+			}); errSIWCOnly != nil {
+				t.Fatalf("expected Codex client standard request to succeed on standalone SIWC-only credential, got: %v", errSIWCOnly)
+			}
+			if _, errSIWCOnlyOuter := executor.Execute(cliproxyauth.WithCodexOuterRequired(ctxRT, true), authSIWCOnly, cliproxyexecutor.Request{
+				Model:   "gpt-5.4",
+				Payload: []byte(`{"model":"gpt-5.4","input":[]}`),
+			}, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAIResponse,
+				Headers:      headers,
+			}); errSIWCOnlyOuter == nil {
+				t.Fatal("expected outer-required request to fail closed on standalone SIWC-only credential")
 			}
 		})
 	}

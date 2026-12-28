@@ -637,6 +637,16 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	} else {
 		auth.CredentialVersion = existingVersion
 	}
+	sameSIWCRefresh := authSIWCTokenField(existing, "refresh_token") != "" &&
+		authSIWCTokenField(existing, "refresh_token") == authSIWCTokenField(auth, "refresh_token")
+	sameSIWCClient := authSIWCTokenField(existing, "client_id") != "" &&
+		authSIWCTokenField(existing, "client_id") == authSIWCTokenField(auth, "client_id")
+	if auth.siwcUsageWindowStart.IsZero() && !existing.siwcUsageWindowStart.IsZero() &&
+		(!credChanged || mode == updateModeRefresh ||
+			(authRefreshToken(existing) != "" && authRefreshToken(existing) == authRefreshToken(auth)) ||
+			sameSIWCRefresh || sameSIWCClient) {
+		auth.siwcUsageWindowStart = existing.siwcUsageWindowStart
+	}
 	cooldownStateChanged := false
 	now := time.Now()
 	preserveAuthRecoveryWatermarks(auth, existing)

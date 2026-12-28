@@ -116,3 +116,55 @@ func TestParseConfigBytes_CodexSignInWithChatGPTIdentifier(t *testing.T) {
 		t.Fatalf("EffectiveSignInWithChatGPTIdentifier = %q, want CustomSIWCClient/2.0", got)
 	}
 }
+
+func TestParseConfigBytes_CodexCompactionModel(t *testing.T) {
+	defaultCfg, errDefault := ParseConfigBytes([]byte("port: 8317\n"))
+	if errDefault != nil {
+		t.Fatalf("ParseConfigBytes (default) error: %v", errDefault)
+	}
+	if got := defaultCfg.Codex.EffectiveCompactionModel(); got != "" {
+		t.Fatalf("EffectiveCompactionModel (default) = %q, want empty", got)
+	}
+
+	cases := []struct {
+		name     string
+		raw      string
+		validate bool
+	}{
+		{
+			name:     "v8 canonical",
+			raw:      "upstream:\n  codex:\n    compaction-model: \"  gpt-6-luna  \"\n",
+			validate: true,
+		},
+		{
+			name: "historical oauth",
+			raw:  "oauth:\n  providers:\n    codex:\n      compaction-model: \"  gpt-6-luna  \"\n",
+		},
+		{
+			name: "legacy",
+			raw:  "codex:\n  compaction-model: \"  gpt-6-luna  \"\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.validate {
+				if errValidate := ValidateV8Config([]byte(tc.raw)); errValidate != nil {
+					t.Fatalf("ValidateV8Config error: %v", errValidate)
+				}
+			}
+			cfg, errParse := ParseConfigBytes([]byte(tc.raw))
+			if errParse != nil {
+				t.Fatalf("ParseConfigBytes error: %v", errParse)
+			}
+			if cfg.Codex.CompactionModel != "gpt-6-luna" {
+				t.Fatalf("CompactionModel = %q, want gpt-6-luna", cfg.Codex.CompactionModel)
+			}
+			if got := cfg.Codex.EffectiveCompactionModel(); got != "gpt-6-luna" {
+				t.Fatalf("EffectiveCompactionModel = %q, want gpt-6-luna", got)
+			}
+			if got := cfg.ForAPIKey().Codex.EffectiveCompactionModel(); got != "gpt-6-luna" {
+				t.Fatalf("ForAPIKey().Codex.EffectiveCompactionModel = %q, want gpt-6-luna", got)
+			}
+		})
+	}
+}

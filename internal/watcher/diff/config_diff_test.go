@@ -8,6 +8,26 @@ import (
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
+func TestBuildConfigChangeDetailsCodexCompactionModel(t *testing.T) {
+	oldCfg, newCfg := &config.Config{}, &config.Config{}
+	newCfg.Codex.CompactionModel = "gpt-5.4-mini"
+	for _, tc := range []struct {
+		old, new *config.Config
+		want     string
+	}{
+		{oldCfg, newCfg, "codex.compaction-model: <none> -> gpt-5.4-mini"},
+		{newCfg, oldCfg, "codex.compaction-model: gpt-5.4-mini -> <none>"},
+	} {
+		changes := BuildConfigChangeDetails(tc.old, tc.new)
+		if len(changes) != 1 || changes[0] != tc.want {
+			t.Fatalf("changes = %v, want [%s]", changes, tc.want)
+		}
+	}
+	if changes := BuildConfigChangeDetails(newCfg, newCfg); len(changes) != 0 {
+		t.Fatalf("unchanged compaction-model produced changes: %v", changes)
+	}
+}
+
 func TestBuildConfigChangeDetailsClientCodexEnableApplyPatch(t *testing.T) {
 	oldCfg, newCfg := &config.Config{}, &config.Config{}
 	newCfg.Client.Codex.EnableApplyPatch = true

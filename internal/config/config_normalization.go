@@ -82,6 +82,7 @@ func (cfg *Config) SanitizeCodexHeaderDefaults() {
 	cfg.CodexHeaderDefaults.UserAgent = strings.TrimSpace(cfg.CodexHeaderDefaults.UserAgent)
 	cfg.CodexHeaderDefaults.BetaFeatures = strings.TrimSpace(cfg.CodexHeaderDefaults.BetaFeatures)
 	cfg.Codex.SignInWithChatGPTIdentifier = strings.TrimSpace(cfg.Codex.SignInWithChatGPTIdentifier)
+	cfg.Codex.CompactionModel = strings.TrimSpace(cfg.Codex.CompactionModel)
 }
 
 // SanitizeClientCodex trims and deduplicates configured client.codex string lists.

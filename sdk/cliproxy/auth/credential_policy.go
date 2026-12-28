@@ -40,6 +40,9 @@ func CredentialPolicyAllows(policy string, auth *Auth) bool {
 		}
 		switch auth.AuthKind() {
 		case AuthKindOAuth:
+			if IsCodexSIWCOnly(auth) {
+				return false
+			}
 			return true
 		case AuthKindAPIKey:
 			return strings.EqualFold(authAttribute(auth, AttributeCodexAlphaSearch), "true")

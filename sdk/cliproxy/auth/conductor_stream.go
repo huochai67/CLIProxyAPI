@@ -383,7 +383,9 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 }
 
 func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context, auth *Auth, resolveAuth func() *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64, attemptStart time.Time, cancelAttempt context.CancelFunc) *cliproxyexecutor.StreamResult {
-	ctx = m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), false, opts.Headers)
+	outerRequired := requiresOuterCodexCredential(opts) || IsCodexOuterRequired(ctx)
+	ctx = WithCodexOuterRequired(ctx, outerRequired)
+	ctx = m.withCodexClientRequest(ctx, outerRequired, false, opts.Headers)
 	currentAuth := func() *Auth {
 		if resolveAuth != nil {
 			if latest := resolveAuth(); latest != nil {
@@ -417,6 +419,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 		var sawIncomplete bool
 		var completionTracker streamCompletionTracker
 		var recordedSuccess bool
+		var recordedSIWCWindow bool
 		var outcomeState atomic.Int32
 		recordSuccess := func() {
 			if failed || recordedSuccess || !outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeSuccess) {
@@ -540,6 +543,10 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 			}
 			if incompleteChunk {
 				sawIncomplete = true
+			}
+			if (completedChunk || incompleteChunk) && !recordedSIWCWindow {
+				recordedSIWCWindow = true
+				m.recordSIWCUsageWindowActivity(ctx, currentAuth(), time.Now())
 			}
 			payload := rewriteForceMappedStreamChunk(rewriter, chunk.Payload)
 			if len(payload) == 0 {
@@ -1154,7 +1161,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				return
 			}
 			if res != nil && res.Chunks != nil {
-				drainCtx := m.withCodexClientRequest(execCtx, isOpenAIImageExecutionOptions(execOpts), false, execOpts.Headers)
+				drainOuterRequired := requiresOuterCodexCredential(execOpts) || IsCodexOuterRequired(execCtx)
+				drainCtx := WithCodexOuterRequired(execCtx, drainOuterRequired)
+				drainCtx = m.withCodexClientRequest(drainCtx, drainOuterRequired, false, execOpts.Headers)
 				m.drainCanceledStreamChunks(drainCtx, fallbackAuth, resolveAttemptAuth, provider, resultModel, routeModel, execOpts, ephemeralResult, executionSeq, res.Chunks, &recorded)
 			}
 		}

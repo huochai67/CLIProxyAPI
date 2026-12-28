@@ -477,6 +477,10 @@ type CodexConfig struct {
 	// for Codex Sign in with ChatGPT (SIWC) OAuth authorization and API requests.
 	// Defaults to "CLIProxyAPI".
 	SignInWithChatGPTIdentifier string `yaml:"signin-with-chatgpt-identifier,omitempty" json:"signin-with-chatgpt-identifier,omitempty"`
+	// CompactionModel overrides the upstream model used for Codex remote compaction
+	// requests (/responses/compact and compaction_trigger). When empty, the requested
+	// model is preserved.
+	CompactionModel string `yaml:"compaction-model,omitempty" json:"compaction-model,omitempty"`
 }
 
 // WebsocketCompressionEnabled reports whether WebSocket compression is enabled.
@@ -503,6 +507,12 @@ func (c CodexConfig) EffectiveSignInWithChatGPTIdentifier() string {
 		return v
 	}
 	return DefaultSignInWithChatGPTIdentifier
+}
+
+// EffectiveCompactionModel returns the configured Codex remote compaction model
+// override, or an empty string when unset or blank (meaning keep the requested model).
+func (c CodexConfig) EffectiveCompactionModel() string {
+	return strings.TrimSpace(c.CompactionModel)
 }
 
 // DefaultCodexStreamBootstrapTimeout is the default maximum duration to buffer bootstrap events.

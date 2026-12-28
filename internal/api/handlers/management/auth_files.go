@@ -1025,11 +1025,15 @@ func extractCodexIDTokenClaims(auth *coreauth.Auth) gin.H {
 	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		return nil
 	}
-	idTokenRaw, ok := auth.Metadata["id_token"].(string)
-	if !ok {
-		return nil
-	}
+	idTokenRaw, _ := auth.Metadata["id_token"].(string)
 	idToken := strings.TrimSpace(idTokenRaw)
+	if idToken == "" {
+		if siwcMap, ok := auth.Metadata["siwc"].(map[string]any); ok {
+			if siwcIDToken, okTok := siwcMap["id_token"].(string); okTok {
+				idToken = strings.TrimSpace(siwcIDToken)
+			}
+		}
+	}
 	if idToken == "" {
 		return nil
 	}

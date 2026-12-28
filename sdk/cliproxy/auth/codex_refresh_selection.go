@@ -25,6 +25,12 @@ func refreshAccessError(auth *Auth, message string, accessTokenRejected, wasTerm
 	return &Error{Code: "unauthorized", Message: message, HTTPStatus: http.StatusUnauthorized}
 }
 
+// codexMissingOuterAccessForRequest reports whether a request requires a Codex
+// credential's outer (non-SIWC) partition while the credential is SIWC-only.
+func codexMissingOuterAccessForRequest(ctx context.Context, auth *Auth, headers ...http.Header) bool {
+	return IsCodexSIWCOnly(auth) && !IsCodexUseSIWCForRequest(ctx, auth, headers...)
+}
+
 // codexRefreshMissingAccessForRequest keeps model-level availability from
 // admitting a missing token while its grant still requires recovery.
 func codexRefreshMissingAccessForRequest(ctx context.Context, auth *Auth, headers ...http.Header) bool {

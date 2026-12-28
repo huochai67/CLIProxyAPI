@@ -984,9 +984,21 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				}
 			}
 		}
+		isCompactionTriggerTurn := responsesWebsocketPayloadHasCompactionTrigger(payload)
+		turnPinnedAuthID := pinnedAuthID
+		offloadedFromSIWCPin := false
+		if isCompactionTriggerTurn && turnPinnedAuthID != "" {
+			if pinnedAuth, ok := sessionAuthByID(turnPinnedAuthID); ok && coreauth.IsCodexSIWCOnly(pinnedAuth) {
+				// Standalone SIWC credentials cannot execute compaction_trigger;
+				// unpin this turn only so selection can offload to an outer Codex credential
+				// without losing the WebSocket's SIWC pin for subsequent normal turns.
+				turnPinnedAuthID = ""
+				offloadedFromSIWCPin = true
+			}
+		}
 		useUpstreamWebsocketPassthrough := h.responsesWebsocketUsesUpstreamWebsocketPassthrough(requestModelName)
-		if pinnedAuthID != "" {
-			if pinnedAuth, ok := sessionAuthByID(pinnedAuthID); ok && responsesWebsocketAuthSupportsIncrementalInput(pinnedAuth) {
+		if turnPinnedAuthID != "" {
+			if pinnedAuth, ok := sessionAuthByID(turnPinnedAuthID); ok && responsesWebsocketAuthSupportsIncrementalInput(pinnedAuth) {
 				provider := strings.ToLower(strings.TrimSpace(pinnedAuth.Provider))
 				useUpstreamWebsocketPassthrough = provider == "codex" || provider == "xai"
 			}
@@ -994,7 +1006,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		nativeWebsocketPassthrough := !routeOverridesModelResolution && responsesWebsocketNativePassthroughAllowed(
 			upstreamMode,
 			useUpstreamWebsocketPassthrough,
-			pinnedAuthID,
+			turnPinnedAuthID,
 			upstreamWebsocketAuthID,
 		)
 		requestRequiresCurrentUpstreamWebsocket := responsesWebsocketRequestRequiresCurrentUpstream(payload)
@@ -1038,25 +1050,37 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						if compactionAuth, _, ok := sessionAuthByIDWithSource(observedCompaction.authID); ok && compactionAuth != nil {
 							if compactionAuth.Status == coreauth.StatusActive {
 								observedCompactionSupported = true
-								observedCompactionReplayAuthID = observedCompaction.authID
+								if !responsesWebsocketAuthSupportsCompactionReplay(compactionAuth) {
+									observedCompactionReplayAuthID = observedCompaction.authID
+								}
 							}
 						}
 					} else {
 						// Standard auth route:
-						if pinnedAuthID != "" {
-							if pinnedAuthID == observedCompaction.authID {
+						if turnPinnedAuthID != "" {
+							if turnPinnedAuthID == observedCompaction.authID {
 								observedCompactionSupported = true
-								observedCompactionReplayAuthID = observedCompaction.authID
+								if compactionAuth, ok := sessionAuthByID(observedCompaction.authID); !ok || !responsesWebsocketAuthSupportsCompactionReplay(compactionAuth) {
+									observedCompactionReplayAuthID = observedCompaction.authID
+								}
 							}
 						} else if compactionAuth, homeRuntime, ok := sessionAuthByIDWithSource(observedCompaction.authID); ok && compactionAuth != nil {
 							if homeRuntime {
 								if compactionAuth.Status == coreauth.StatusActive {
 									observedCompactionSupported = true
-									observedCompactionReplayAuthID = observedCompaction.authID
+									if !responsesWebsocketAuthSupportsCompactionReplay(compactionAuth) {
+										observedCompactionReplayAuthID = observedCompaction.authID
+									}
 								}
 							} else if h.responsesWebsocketPinnedAuthMatchesModel(compactionAuth, requestModelName, observedCompaction.modelKey, false) {
 								observedCompactionSupported = true
-								observedCompactionReplayAuthID = observedCompaction.authID
+								// Codex credentials natively support cross-credential compaction replay.
+								// Do not force-pin the replay back to a temporary HTTP compaction fallback
+								// (such as a low-priority relay API key), which would bypass priority tiers
+								// and rebind session affinity away from the session's primary credential.
+								if !responsesWebsocketAuthSupportsCompactionReplay(compactionAuth) {
+									observedCompactionReplayAuthID = observedCompaction.authID
+								}
 							}
 						}
 					}
@@ -1065,8 +1089,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 		allowCompactionReplayBypass := observedCompactionSupported
 		if !nativeWebsocketPassthrough {
-			if pinnedAuthID != "" {
-				if pinnedAuth, ok := sessionAuthByID(pinnedAuthID); ok && pinnedAuth != nil {
+			if turnPinnedAuthID != "" {
+				if pinnedAuth, ok := sessionAuthByID(turnPinnedAuthID); ok && pinnedAuth != nil {
 					allowCompactionReplayBypass = allowCompactionReplayBypass || responsesWebsocketAuthSupportsCompactionReplay(pinnedAuth)
 				}
 			} else {
@@ -1201,7 +1225,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		modelName := strings.Clone(ojson.GetBytesNoCopy(requestJSON, "model").String())
 		executionAuthID := ""
 		if !routeOverridesModelResolution {
-			executionAuthID = pinnedAuthID
+			executionAuthID = turnPinnedAuthID
 		}
 		if executionAuthID == "" {
 			executionAuthID = observedCompactionReplayAuthID
@@ -1222,7 +1246,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 
 		turnExecutionParent := coreauth.WithFreshRequestContinuitySession(executionParent)
 		for {
-			lastAttemptedAuthID = pinnedAuthID
+			lastAttemptedAuthID = turnPinnedAuthID
 			attemptedUpstreamMode = responsesWebsocketUpstreamModeUnknown
 			selectedAuthObserved = false
 			nativeRequest := util.IsCodexResponsesLiteRequest(payload, c.Request.Header)
@@ -1294,8 +1318,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				captured := target
 				turnDisconnectState.poolTarget.Store(&captured)
 			})
-			if pinnedAuthID != "" {
-				initialAuthID := pinnedAuthID
+			if turnPinnedAuthID != "" {
+				initialAuthID := turnPinnedAuthID
 				turnDisconnectState.lastAttemptedAuthID.Store(&initialAuthID)
 			}
 			cliCtx = handlers.WithSelectedAuthIDCallback(cliCtx, func(authID string) {
@@ -1311,7 +1335,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				selectedID := authID
 				turnDisconnectState.lastAttemptedAuthID.Store(&selectedID)
 				selectedAuthObserved = true
-				if pinnedAuthID != "" && authID == pinnedAuthID {
+				if turnPinnedAuthID != "" && authID == turnPinnedAuthID {
 					pinnedAuthAttempted = true
 					turnDisconnectState.pinnedAuthAttempted.Store(true)
 				}
@@ -1531,10 +1555,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 
 		toolCacheTurn.commit()
 		pendingPrewarmID = ""
+		skipRememberTemporaryCompactionAuth := false
+		if isCompactionTriggerTurn && lastAttemptedAuthID != "" {
+			if attemptedAuth, ok := sessionAuthByID(lastAttemptedAuthID); ok && responsesWebsocketAuthSupportsCompactionReplay(attemptedAuth) && !coreauth.IsCodexSIWCOnly(attemptedAuth) {
+				if offloadedFromSIWCPin || (pinnedAuthID == "" && h.responsesWebsocketHasCodexSIWCOnlyAuthForModel(modelName)) {
+					skipRememberTemporaryCompactionAuth = true
+				}
+			}
+		}
 		localTurnExecuted := cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx)
 		if localTurnExecuted {
 			attemptedUpstreamMode = responsesWebsocketUpstreamModeHTTP
-			if lastAttemptedAuthID != "" {
+			if lastAttemptedAuthID != "" && !skipRememberTemporaryCompactionAuth {
 				rememberPinnedAuth(lastAttemptedAuthID, modelName)
 			}
 			nextLastRequest = responsesWebsocketLocalCompactionBoundaryRequest(requestJSON)
@@ -1542,9 +1574,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		localCompactionBoundary = localTurnExecuted
 		upstreamMode = attemptedUpstreamMode
 		if upstreamMode == responsesWebsocketUpstreamModeWS {
-			upstreamWebsocketAuthID = lastAttemptedAuthID
-			if lastAttemptedAuthID != "" {
-				rememberPinnedAuth(lastAttemptedAuthID, modelName)
+			if skipRememberTemporaryCompactionAuth {
+				upstreamWebsocketAuthID = ""
+			} else {
+				upstreamWebsocketAuthID = lastAttemptedAuthID
+				if lastAttemptedAuthID != "" {
+					rememberPinnedAuth(lastAttemptedAuthID, modelName)
+				}
 			}
 			passthroughModelName = modelName
 			lastRequest = nil

@@ -349,6 +349,9 @@ func mergeRuntimeCooldownSaveDelta(target, before, after *Auth, preserveConcurre
 			preserveModelStateRecoveryWatermarks(targetState, afterState)
 		}
 	}
+	if !after.siwcUsageWindowStart.Equal(before.siwcUsageWindowStart) && (!preserveConcurrent || target.siwcUsageWindowStart.Equal(before.siwcUsageWindowStart)) {
+		target.siwcUsageWindowStart = after.siwcUsageWindowStart
+	}
 	if !maps.Equal(after.Quota.cooldownSignals, before.Quota.cooldownSignals) && (!preserveConcurrent || maps.Equal(target.Quota.cooldownSignals, before.Quota.cooldownSignals)) {
 		target.Quota.cooldownSignals = maps.Clone(after.Quota.cooldownSignals)
 	}

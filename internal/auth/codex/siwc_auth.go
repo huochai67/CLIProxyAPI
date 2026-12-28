@@ -53,6 +53,71 @@ func OverrideSIWCTokenEndpointURLForTest(endpoint string) func() {
 	}
 }
 
+// SIWCIdentity holds non-secret identity claims parsed from a SIWC ID token.
+type SIWCIdentity struct {
+	Email     string
+	AccountID string
+	Subject   string
+	PlanType  string
+}
+
+// IdentityKey returns the most stable identifier available for disambiguating
+// standalone SIWC credential files.
+func (id SIWCIdentity) IdentityKey(clientID, deviceID string) string {
+	for _, candidate := range []string{id.AccountID, id.Subject, clientID, deviceID} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// ExtractSIWCIdentity extracts identity metadata from a SIWC token response's ID token.
+// PlanType is left empty when the ID token does not include chatgpt_plan_type so
+// model registration falls back to the default Codex catalog instead of "free".
+func ExtractSIWCIdentity(tokenData *CodexSIWCTokenData) SIWCIdentity {
+	if tokenData == nil || strings.TrimSpace(tokenData.IDToken) == "" {
+		return SIWCIdentity{}
+	}
+	claims, errParse := ParseJWTToken(tokenData.IDToken)
+	if errParse != nil || claims == nil {
+		return SIWCIdentity{}
+	}
+	return SIWCIdentity{
+		Email:     strings.TrimSpace(claims.GetUserEmail()),
+		AccountID: strings.TrimSpace(claims.GetAccountID()),
+		Subject:   strings.TrimSpace(claims.Sub),
+		PlanType:  strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType),
+	}
+}
+
+// BuildStandaloneSIWCMetadata constructs the credential JSON map for a standalone
+// SIWC Codex credential without outer ChatGPT OAuth tokens.
+func BuildStandaloneSIWCMetadata(tokenData *CodexSIWCTokenData, proxyURL string) map[string]any {
+	if tokenData == nil {
+		return nil
+	}
+	identity := ExtractSIWCIdentity(tokenData)
+	out := map[string]any{
+		"type":     "codex",
+		"use_siwc": true,
+		"siwc":     tokenData.ToMap(),
+	}
+	if identity.Email != "" {
+		out["email"] = identity.Email
+	}
+	if identity.AccountID != "" {
+		out["account_id"] = identity.AccountID
+	}
+	if identity.PlanType != "" {
+		out["plan_type"] = identity.PlanType
+	}
+	if trimmedProxy := strings.TrimSpace(proxyURL); trimmedProxy != "" {
+		out["proxy_url"] = trimmedProxy
+	}
+	return out
+}
+
 // IsValidUUID reports whether raw is a canonical 36-char UUID string.
 func IsValidUUID(raw string) bool {
 	return siwcUUIDPattern.MatchString(strings.TrimSpace(raw))

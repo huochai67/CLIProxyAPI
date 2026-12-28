@@ -1,6 +1,8 @@
 package codex
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"unicode"
@@ -29,6 +31,65 @@ func CredentialFileName(email, planType, hashAccountID string, includeProviderPr
 		return fmt.Sprintf("%s-%s.json", prefix, email)
 	}
 	return fmt.Sprintf("%s-%s-%s.json", prefix, email, plan)
+}
+
+// SIWCCredentialFileName returns a safe, deterministic filename for a standalone
+// Sign in with ChatGPT (SIWC) Codex credential. The "codex-siwc-" prefix avoids
+// colliding with dual-partition Codex OAuth credential files for the same account.
+func SIWCCredentialFileName(email, planType, identityKey string) string {
+	safeEmail := sanitizeSIWCEmailForFilename(email)
+	plan := normalizePlanTypeForFilename(planType)
+
+	hashSource := strings.TrimSpace(identityKey)
+	if hashSource == "" && strings.TrimSpace(email) != "" {
+		hashSource = strings.ToLower(strings.TrimSpace(email))
+	}
+	hashID := ""
+	if hashSource != "" {
+		digest := sha256.Sum256([]byte(hashSource))
+		hashID = hex.EncodeToString(digest[:])[:8]
+	}
+
+	parts := []string{"codex", "siwc"}
+	if hashID != "" {
+		parts = append(parts, hashID)
+	}
+	if safeEmail != "" {
+		parts = append(parts, safeEmail)
+	}
+	if plan != "" {
+		parts = append(parts, plan)
+	}
+	return strings.Join(parts, "-") + ".json"
+}
+
+func sanitizeSIWCEmailForFilename(email string) string {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(email))
+	for _, r := range email {
+		switch {
+		case unicode.IsLetter(r), unicode.IsDigit(r), r == '@', r == '.', r == '_', r == '-', r == '+':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	sanitized := strings.Trim(b.String(), "._-")
+	for strings.Contains(sanitized, "..") {
+		sanitized = strings.ReplaceAll(sanitized, "..", "_")
+	}
+	if len(sanitized) > 96 {
+		sanitized = sanitized[:96]
+		sanitized = strings.TrimRight(sanitized, "._-")
+	}
+	if sanitized == "" || sanitized == "." || sanitized == ".." {
+		return ""
+	}
+	return sanitized
 }
 
 func normalizePlanTypeForFilename(planType string) string {

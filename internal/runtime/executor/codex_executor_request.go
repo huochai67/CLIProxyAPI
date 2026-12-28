@@ -687,6 +687,15 @@ func stripCodexSIWCUnsupportedFieldsDocWithItems(doc *ojson.Doc, inputItems []oj
 	// layer has already resolved it into the top-level effort, so only the
 	// unsupported items are removed in that case.
 	inputItems = thinking.CollapseConfigurationUpdatesDocWithItems(doc, inputItems, len(opts) > 0 && opts[0].KeepTopLevelEffort)
+	// SIWC subscriptions also reject Codex Multi-Agent V2 agent_message input items
+	// with subscription_sharing_unsupported_capability. Convert agent_message items
+	// into portable message/user input and normalize rewritten item IDs while
+	// keeping reserved collaboration tool schemas untouched unless
+	// client.codex.optimize-multi-agent-v2 renames the collaboration namespace.
+	if helps.RewriteCodexMultiAgentV2InputCompatDoc(doc, context.Background(), nil, nil) {
+		helps.SanitizeCodexInputItemIDsDoc(doc)
+		inputItems = nil
+	}
 	_ = doc.Delete("prompt_cache_retention")
 	_ = doc.Delete("prompt_cache_options")
 	_ = doc.Delete("max_completion_tokens")

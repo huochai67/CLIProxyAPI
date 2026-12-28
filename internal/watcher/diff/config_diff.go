@@ -238,6 +238,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Codex.OrphanDelegationCompatibility != newCfg.Codex.OrphanDelegationCompatibility {
 		changes = append(changes, fmt.Sprintf("codex.orphan-delegation-compatibility: %t -> %t", oldCfg.Codex.OrphanDelegationCompatibility, newCfg.Codex.OrphanDelegationCompatibility))
 	}
+	if strings.TrimSpace(oldCfg.Codex.CompactionModel) != strings.TrimSpace(newCfg.Codex.CompactionModel) {
+		changes = append(changes, fmt.Sprintf("codex.compaction-model: %s -> %s", displayOptionalValue(oldCfg.Codex.CompactionModel), displayOptionalValue(newCfg.Codex.CompactionModel)))
+	}
 	if oldCfg.Claude.ToolSearch != newCfg.Claude.ToolSearch {
 		changes = append(changes, fmt.Sprintf("claude.tool-search: %t -> %t", oldCfg.Claude.ToolSearch, newCfg.Claude.ToolSearch))
 	}

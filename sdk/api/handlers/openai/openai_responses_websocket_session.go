@@ -1,11 +1,13 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -217,6 +219,34 @@ func responsesWebsocketAuthSupportsCompactionReplay(auth *coreauth.Auth) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
+}
+
+var responsesWebsocketCompactionTriggerMarker = []byte("compaction_trigger")
+
+func responsesWebsocketPayloadHasCompactionTrigger(payload []byte) bool {
+	if len(payload) == 0 || !bytes.Contains(payload, responsesWebsocketCompactionTriggerMarker) {
+		return false
+	}
+	input := ojson.GetBytesNoCopy(payload, "input")
+	if !input.IsArray() {
+		return false
+	}
+	for _, item := range input.Array() {
+		if item.Get("type").String() == "compaction_trigger" {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *OpenAIResponsesAPIHandler) responsesWebsocketHasCodexSIWCOnlyAuthForModel(modelName string) bool {
+	auths, _ := h.responsesWebsocketAvailableAuthsForModel(modelName)
+	for _, auth := range auths {
+		if coreauth.IsCodexSIWCOnly(auth) {
+			return true
+		}
+	}
+	return false
 }
 
 func responsesWebsocketAuthAvailableForModel(auth *coreauth.Auth, modelName string, now time.Time) bool {

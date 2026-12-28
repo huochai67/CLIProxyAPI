@@ -59,7 +59,8 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		return res, errCompact
 	}
 
-	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	_, effectiveBaseModel, _ := resolveCodexCompactionModel(e.cfg, isCompat, req, opts, baseModel)
+	reporter := helps.NewExecutorUsageReporter(ctx, e, effectiveBaseModel, auth)
 	fellBackToHTTP := false
 	defer func() {
 		if !fellBackToHTTP {
@@ -98,7 +99,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		unlockStreamSession()
 		return nil, codexWebsocketTurnEventID(err, req.Payload)
 	}
-	if prepared.upstreamModel != "" && prepared.upstreamModel != baseModel {
+	if prepared.upstreamModel != "" && prepared.upstreamModel != effectiveBaseModel {
 		reporter.SetUpstreamModel(prepared.upstreamModel)
 	}
 	from := prepared.from
@@ -967,6 +968,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if errExpand != nil {
 		return nil, compactionExpandError(errExpand)
 	}
+	effectiveReqModel, effectiveBaseModel, _ := resolveCodexCompactionModel(e.cfg, isCompat, req, opts, baseModel)
 	apiKey, baseURL := codexCredsForRequest(ctx, auth, opts.Headers)
 	if errSIWC := ensureCodexSIWCCredentialsForRequest(ctx, auth, apiKey, opts.Headers); errSIWC != nil {
 		return nil, errSIWC
@@ -988,18 +990,18 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if len(opts.OriginalRequest) > 0 {
 		originalPayload = opts.OriginalRequest
 	}
-	translateOriginal, useDocForOriginalTools := prepareCodexOriginalPayloadMode(e.cfg, "codex-websockets", baseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC)
+	translateOriginal, useDocForOriginalTools := prepareCodexOriginalPayloadMode(e.cfg, "codex-websockets", effectiveBaseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC)
 	var translateOriginalPayload []byte
 	if translateOriginal {
 		translateOriginalPayload = originalPayload
 	}
-	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
+	targetModel := resolveResponsesSignatureTargetModel(effectiveBaseModel, req, opts)
 	originalTranslated, doc, inputItems, updatesChanged, err := translateCodexRequestPairDocWithUpdateIntentContext(ctx, from, to, targetModel, translateOriginalPayload, req.Payload, true, isCompat)
 	if err != nil {
 		return nil, err
 	}
 	if translateOriginal {
-		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
+		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", effectiveBaseModel)
 	}
 	if shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, opts.Headers) {
 		if translateOriginal {
@@ -1014,9 +1016,11 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		inputItems, _ = helps.NormalizeCodexInputAudioDocWithItems(doc, inputItems)
 	}
 	normalizeCodexOutputBudgetDoc(doc)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	helps.SetStringIfDifferentDoc(doc, "model", effectiveBaseModel)
 
-	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+	thinkingReq := req
+	thinkingReq.Model = effectiveReqModel
+	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, thinkingReq, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
 	if err != nil {
 		return nil, err
 	}
@@ -1027,8 +1031,8 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if useDocForOriginalTools {
 		originalDoc = doc
 	}
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, "codex-websockets", effectiveBaseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
+	helps.SetStringIfDifferentDoc(doc, "model", effectiveBaseModel)
 	if !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPToWebsocketsEnabled(auth) {
 		normalizeCodexHTTPOptionsDoc(doc, true)
 	}
@@ -1038,9 +1042,9 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if !useSIWC {
 		normalizeCodexInstructionsDoc(doc, preserveNativeOutput)
 		if helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
-			checkModel := req.Model
+			checkModel := effectiveReqModel
 			if strings.TrimSpace(checkModel) == "" {
-				checkModel = baseModel
+				checkModel = effectiveBaseModel
 			}
 			ensureImageGenerationToolDocWithItems(doc, inputItems, checkModel, auth, opts.Headers)
 			if !codexAuthUsesAPIKey(auth) {
@@ -1088,7 +1092,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		unconfiguredInstructions = strings.Clone(doc.Get("instructions").Raw)
 	}
 	if useSIWC {
-		inputItems, _ = applyCodexSIWCWebsocketBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+		inputItems, _ = applyCodexSIWCWebsocketBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(effectiveReqModel)})
 	}
 	var sess *codexWebsocketSession
 	if len(sessions) > 0 {

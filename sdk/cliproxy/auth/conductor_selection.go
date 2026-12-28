@@ -1221,6 +1221,25 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
 }
 
+func siwcOnlySkippedSessionAffinityAuthIDs(ctx context.Context, selector Selector, affinityCandidates []*Auth, opts cliproxyexecutor.Options) map[string]struct{} {
+	if _, ok := selector.(*SessionAffinitySelector); !ok || !(IsCodexOuterRequired(ctx) || requiresOuterCodexCredential(opts)) || len(affinityCandidates) == 0 {
+		return nil
+	}
+	var authIDs map[string]struct{}
+	for _, candidate := range affinityCandidates {
+		if candidate == nil || candidate.ID == "" {
+			continue
+		}
+		if codexMissingOuterAccessForRequest(ctx, candidate, opts.Headers) {
+			if authIDs == nil {
+				authIDs = make(map[string]struct{}, len(affinityCandidates))
+			}
+			authIDs[candidate.ID] = struct{}{}
+		}
+	}
+	return authIDs
+}
+
 func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Context, selector Selector, affinityCandidates []*Auth, routeModel string, opts cliproxyexecutor.Options, now time.Time) map[string]struct{} {
 	affinity, ok := selector.(*SessionAffinitySelector)
 	if !ok || affinity == nil || (!affinity.rebindOnQuotaOnly && !affinity.rebindNeverForModel(routeModel)) || len(affinityCandidates) == 0 {
@@ -2735,6 +2754,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
+	siwcOnlySkippedIDs := siwcOnlySkippedSessionAffinityAuthIDs(ctx, selector, candidates, opts)
 	m.mu.RUnlock()
 
 	var (
@@ -2778,11 +2798,13 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 				accountingAuths = nil
 			}
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
+			siwcOnlySkippedIDs = siwcOnlySkippedSessionAffinityAuthIDs(ctx, selector, candidates, opts)
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		selectorCtx = withSessionAffinitySIWCOnlySkippedAuthIDs(selectorCtx, siwcOnlySkippedIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
 		}
@@ -3308,6 +3330,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		accountingAuths = fullAvailable
 	}
 	affinitySnapshots := cloneAuthSlice(affinityCandidates)
+	siwcOnlySkippedIDs := siwcOnlySkippedSessionAffinityAuthIDs(ctx, selector, candidates, opts)
 	m.mu.RUnlock()
 
 	var (
@@ -3351,11 +3374,13 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				accountingAuths = nil
 			}
 			affinitySnapshots = cloneAuthSlice(affinityCandidates)
+			siwcOnlySkippedIDs = siwcOnlySkippedSessionAffinityAuthIDs(ctx, selector, candidates, opts)
 			m.mu.RUnlock()
 		}
 		transientAuthIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, selector, affinitySnapshots, model, opts, now)
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		selectorCtx = withSessionAffinitySIWCOnlySkippedAuthIDs(selectorCtx, siwcOnlySkippedIDs)
 		if sessionBindingAdvisor != nil {
 			selectorCtx = withSessionBindingAdvisor(selectorCtx, sessionBindingAdvisor)
 		}

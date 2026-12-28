@@ -95,20 +95,30 @@ const CodexRefreshOutcomeMetadataKey = "codex_refresh_outcomes"
 const CodexClientID = codexauth.ClientID
 const CodexTokenEndpoint = codexauth.TokenURL
 
-// ApplyCodexPlan projects stored subscription metadata, including legacy ID-token-only records.
+// ApplyCodexPlan projects stored subscription metadata, including legacy ID-token-only records
+// and standalone SIWC credentials.
 func ApplyCodexPlan(metadata map[string]any, attrs map[string]string) {
 	if plan, _ := metadata["plan_type"].(string); strings.TrimSpace(plan) != "" {
 		attrs["plan_type"] = strings.TrimSpace(plan)
 		return
 	}
 	id, _ := metadata["id_token"].(string)
-	if strings.TrimSpace(id) == "" {
+	if strings.TrimSpace(id) != "" {
+		if claims, err := codexauth.ParseJWTToken(id); err == nil && claims != nil {
+			attrs["plan_type"] = claims.GetPlanType()
+		} else {
+			attrs["plan_type"] = codexauth.DefaultPlanType
+		}
 		return
 	}
-	if claims, err := codexauth.ParseJWTToken(id); err == nil && claims != nil {
-		attrs["plan_type"] = claims.GetPlanType()
-	} else {
-		attrs["plan_type"] = codexauth.DefaultPlanType
+	if siwcMap, ok := metadata["siwc"].(map[string]any); ok {
+		if siwcID, okTok := siwcMap["id_token"].(string); okTok && strings.TrimSpace(siwcID) != "" {
+			if claims, err := codexauth.ParseJWTToken(siwcID); err == nil && claims != nil {
+				if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
+					attrs["plan_type"] = pt
+				}
+			}
+		}
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -2413,9 +2414,21 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	releasedCredentialQuota := false
 	appliedVerification := false
 	wasTOSSkippedBefore := false
+	var siwcWindowStartToPersist time.Time
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
 	rejectsToken := rejectsAccessToken(result)
+
+	needSIWCHydrate := false
+	m.mu.RLock()
+	if auth, ok := m.auths[result.AuthID]; ok && auth != nil && IsCodexUseSIWC(auth) && !hasActiveSIWCUsageWindow(auth.siwcUsageWindowStart, now) {
+		needSIWCHydrate = true
+	}
+	m.mu.RUnlock()
+	var hydratedSIWCWindowStart time.Time
+	if needSIWCHydrate {
+		hydratedSIWCWindowStart, _ = loadPersistedSIWCUsageWindowStart(ctx, result.AuthID, now)
+	}
 
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
@@ -2446,6 +2459,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		now = time.Now()
+		if !hydratedSIWCWindowStart.IsZero() && IsCodexUseSIWC(auth) &&
+			!hasActiveSIWCUsageWindow(auth.siwcUsageWindowStart, now) &&
+			hasActiveSIWCUsageWindow(hydratedSIWCWindowStart, now) {
+			auth.siwcUsageWindowStart = hydratedSIWCWindowStart
+		}
 		responseHeaders := internallogging.GetResponseHeaders(ctx)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
@@ -2482,6 +2500,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		releasedCredentialQuota, appliedVerification = effect.releasedCredentialQuota, effect.appliedVerification
 		recheckRefresh = effect.recheckRefresh
 		result.CredentialScope = effect.credentialScope
+		siwcWindowStartToPersist = effect.siwcWindowStart
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}
@@ -2507,6 +2526,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			}
 		}
 		m.scheduler.upsertAuthResult(authSnapshot, targetModels, credentialScopedResult)
+	}
+	if authSnapshot != nil && !siwcWindowStartToPersist.IsZero() {
+		persistSIWCUsageWindowStart(ctx, authSnapshot.ID, siwcWindowStartToPersist, now)
 	}
 	if authSnapshot != nil && cooldownStateChanged {
 		m.persistCooldownStates(context.Background())
@@ -2548,6 +2570,7 @@ type credentialResultEffect struct {
 	releasedCredentialQuota     bool
 	appliedVerification         bool
 	credentialScope             bool
+	siwcWindowStart             time.Time
 }
 
 func preserveModelStateRecoveryWatermarks(dst, src *ModelState) {
@@ -2907,6 +2930,11 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 			auth.LastInferenceVerifiedAt = now
 			effect.appliedVerification = true
 		}
+		if !result.SkipQuotaObservation && !result.stateOnly && !isDisabled && !wasTerminalUnauthorized && !(auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now)) && !retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota {
+			if started, ok := recordSIWCUsageWindowStart(auth, now); ok {
+				effect.siwcWindowStart = started
+			}
+		}
 		if !isDisabled {
 			clearTOSViolationMetadata(auth)
 			clearClaudeAccountOnHoldMetadata(auth)
@@ -3165,7 +3193,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 								}
 								reusedOpenWindow = quotaForFailure.NextRecoverAt.After(now)
 								baseBackoffBefore = quotaForFailure.BackoffLevel
-								next, backoffLevel = quotaCooldownAfterFailure(quotaForFailure, now)
+								next, backoffLevel = quotaCooldownAfterFailureForError(auth, quotaForFailure, result.Error, now)
 							}
 							credentialNext = next
 							if isForceResult {
@@ -3175,12 +3203,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 									if auth.credQuotaForceUntil.After(now) {
 										ownModelForceDeadline = auth.credQuotaForceUntil
 									} else {
-										ownModelForceDeadline, _ = quotaCooldownAfterFailure(QuotaState{BackoffLevel: baseBackoffBefore}, now)
+										ownModelForceDeadline, _ = quotaCooldownAfterFailureForError(auth, QuotaState{BackoffLevel: baseBackoffBefore}, result.Error, now)
 									}
 								} else if prevModelForceUntil.After(now) {
 									ownModelForceDeadline = prevModelForceUntil
 								} else {
-									ownModelForceDeadline, _ = quotaCooldownAfterFailure(QuotaState{BackoffLevel: baseBackoffBefore}, now)
+									ownModelForceDeadline, _ = quotaCooldownAfterFailureForError(auth, QuotaState{BackoffLevel: baseBackoffBefore}, result.Error, now)
 								}
 							}
 							if prevStateQuotaActive && (prevStateRecoverAt.After(next) || (!result.CredentialScope && result.RetryAfter == nil)) {
@@ -6380,14 +6408,14 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 				} else {
 					reusedOpenAuthWindow := auth.Quota.NextRecoverAt.After(now)
 					baseAuthBackoff := auth.Quota.BackoffLevel
-					next, auth.Quota.BackoffLevel = quotaCooldownAfterFailure(auth.Quota, now)
+					next, auth.Quota.BackoffLevel = quotaCooldownAfterFailureForError(auth, auth.Quota, resultErr, now)
 					if isForceAuth {
 						if !reusedOpenAuthWindow {
 							ownAuthForceDeadline = next
 						} else if prevAuthForceUntil.After(now) {
 							ownAuthForceDeadline = prevAuthForceUntil
 						} else {
-							ownAuthForceDeadline, _ = quotaCooldownAfterFailure(QuotaState{BackoffLevel: baseAuthBackoff}, now)
+							ownAuthForceDeadline, _ = quotaCooldownAfterFailureForError(auth, QuotaState{BackoffLevel: baseAuthBackoff}, resultErr, now)
 						}
 					}
 				}
@@ -6489,6 +6517,185 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		return time.Time{}, ownAuthRetryDeadline
 	}
 	return ownAuthForceDeadline, ownAuthRetryDeadline
+}
+
+const (
+	siwcUsageWindowDuration = 5 * time.Hour
+	siwcUsageWindowKVPrefix = "codex:siwc:window-start:v1:"
+)
+
+type persistedSIWCUsageWindow struct {
+	WindowStartUnixNano int64 `json:"window_start_unix_nano"`
+}
+
+func siwcUsageWindowKVKey(authID string) string {
+	trimmed := strings.TrimSpace(authID)
+	if trimmed == "" {
+		return ""
+	}
+	return siwcUsageWindowKVPrefix + kvstore.HashKeyPart(trimmed)
+}
+
+func hasActiveSIWCUsageWindow(windowStart, now time.Time) bool {
+	if windowStart.IsZero() || windowStart.After(now) {
+		return false
+	}
+	return windowStart.Add(siwcUsageWindowDuration).After(now)
+}
+
+func recordSIWCUsageWindowStart(auth *Auth, now time.Time) (time.Time, bool) {
+	if auth == nil || !IsCodexUseSIWC(auth) {
+		return time.Time{}, false
+	}
+	if hasActiveSIWCUsageWindow(auth.siwcUsageWindowStart, now) {
+		return auth.siwcUsageWindowStart, false
+	}
+	started := now.Round(0)
+	auth.siwcUsageWindowStart = started
+	return started, true
+}
+
+func loadPersistedSIWCUsageWindowStart(ctx context.Context, authID string, now time.Time) (time.Time, bool) {
+	key := siwcUsageWindowKVKey(authID)
+	if key == "" {
+		return time.Time{}, false
+	}
+	kvCtx := context.Background()
+	if ctx != nil {
+		kvCtx = context.WithoutCancel(ctx)
+	}
+	var stored persistedSIWCUsageWindow
+	kvActive, found := kvstore.KVGetJSONBestEffort(kvCtx, key, &stored)
+	if !kvActive || !found || stored.WindowStartUnixNano <= 0 {
+		return time.Time{}, false
+	}
+	windowStart := time.Unix(0, stored.WindowStartUnixNano).UTC()
+	if !hasActiveSIWCUsageWindow(windowStart, now) {
+		return time.Time{}, false
+	}
+	return windowStart, true
+}
+
+func persistSIWCUsageWindowStart(ctx context.Context, authID string, windowStart, now time.Time) {
+	key := siwcUsageWindowKVKey(authID)
+	if key == "" || !hasActiveSIWCUsageWindow(windowStart, now) {
+		return
+	}
+	remaining := windowStart.Add(siwcUsageWindowDuration).Sub(now)
+	if remaining <= 0 {
+		return
+	}
+	kvCtx := context.Background()
+	if ctx != nil {
+		kvCtx = context.WithoutCancel(ctx)
+	}
+	_ = kvstore.KVSetJSONBestEffort(kvCtx, key, persistedSIWCUsageWindow{
+		WindowStartUnixNano: windowStart.UTC().UnixNano(),
+	}, remaining)
+}
+
+func (m *Manager) recordSIWCUsageWindowActivity(ctx context.Context, auth *Auth, now time.Time) {
+	if m == nil || auth == nil || auth.ID == "" || !IsCodexUseSIWC(auth) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.RLock()
+	live := m.auths[auth.ID]
+	alreadyActive := live != nil && hasActiveSIWCUsageWindow(live.siwcUsageWindowStart, now)
+	isSIWC := live != nil && IsCodexUseSIWC(live)
+	m.mu.RUnlock()
+	if !isSIWC || alreadyActive {
+		return
+	}
+	hydrated, _ := loadPersistedSIWCUsageWindowStart(ctx, auth.ID, now)
+	var started time.Time
+	m.mu.Lock()
+	if live = m.auths[auth.ID]; live != nil && IsCodexUseSIWC(live) && !live.Disabled && live.Status != StatusDisabled {
+		if !hasActiveSIWCUsageWindow(live.siwcUsageWindowStart, now) {
+			if hasActiveSIWCUsageWindow(hydrated, now) {
+				live.siwcUsageWindowStart = hydrated
+			} else if s, ok := recordSIWCUsageWindowStart(live, now); ok {
+				started = s
+			}
+		}
+	}
+	m.mu.Unlock()
+	if !started.IsZero() {
+		persistSIWCUsageWindowStart(ctx, auth.ID, started, now)
+	}
+}
+
+var subscriptionSharingUsageLimitCooldownLadder = [...]time.Duration{
+	30 * time.Minute,
+	time.Hour,
+	2 * time.Hour,
+	5 * time.Hour,
+}
+
+func isSubscriptionSharingUsageLimitResultError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(err.Code), "subscription_sharing_usage_limit_exceeded") {
+		return true
+	}
+	msg := strings.TrimSpace(err.Message)
+	if msg == "" || !strings.Contains(strings.ToLower(msg), "subscription_sharing_usage_limit_exceeded") {
+		return false
+	}
+	if !ojson.Valid(msg) {
+		return true
+	}
+	for _, path := range []string{"error.code", "code", "body.error.code", "response.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(ojson.Get(msg, path).String()), "subscription_sharing_usage_limit_exceeded") {
+			return true
+		}
+	}
+	return false
+}
+
+// quotaCooldownAfterFailureForError returns the recovery deadline and backoff level
+// for a quota failure observed at now. Subscription Sharing (SIWC) usage limits omit
+// reset hints upstream and apply to rolling 5-hour ChatGPT subscription windows:
+// when a local 5-hour window start is known and still active, cool down directly
+// until windowStart + 5h (clamped to minQuotaCooldownFloor); otherwise fall back
+// to the 30m -> 1h -> 2h -> 5h ladder.
+func quotaCooldownAfterFailureForError(auth *Auth, quota QuotaState, err *Error, now time.Time) (time.Time, int) {
+	if !isSubscriptionSharingUsageLimitResultError(err) {
+		return quotaCooldownAfterFailure(quota, now)
+	}
+	if quota.NextRecoverAt.After(now) {
+		return quota.NextRecoverAt, quota.BackoffLevel
+	}
+	if auth != nil && hasActiveSIWCUsageWindow(auth.siwcUsageWindowStart, now) {
+		remaining := auth.siwcUsageWindowStart.Add(siwcUsageWindowDuration).Sub(now)
+		if remaining < minQuotaCooldownFloor {
+			remaining = minQuotaCooldownFloor
+		}
+		return now.Add(remaining).Round(0), quota.BackoffLevel
+	}
+	cooldown, nextLevel := nextSubscriptionSharingUsageLimitCooldown(quota.BackoffLevel, false)
+	var next time.Time
+	if cooldown > 0 {
+		next = now.Add(cooldown).Round(0)
+	}
+	return next, nextLevel
+}
+
+func nextSubscriptionSharingUsageLimitCooldown(prevLevel int, disableCooling bool) (time.Duration, int) {
+	if prevLevel < 0 {
+		prevLevel = 0
+	}
+	if disableCooling {
+		return 0, prevLevel
+	}
+	lastIdx := len(subscriptionSharingUsageLimitCooldownLadder) - 1
+	if prevLevel >= lastIdx {
+		return subscriptionSharingUsageLimitCooldownLadder[lastIdx], lastIdx
+	}
+	return subscriptionSharingUsageLimitCooldownLadder[prevLevel], prevLevel + 1
 }
 
 // quotaCooldownAfterFailure returns the recovery deadline and backoff level for

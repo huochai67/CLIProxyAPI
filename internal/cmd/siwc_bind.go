@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -133,9 +134,9 @@ func saveSIWCToCodexCredentialFile(authFilePath string, siwcData *codex.CodexSIW
 	})
 }
 
-// DoSIWCBind runs the OpenAI Sign in with ChatGPT (SIWC) OAuth flow and writes the resulting
-// SIWC credential section and use_siwc=true into the specified Codex credential file.
-func DoSIWCBind(cfg *config.Config, target string, options *LoginOptions) {
+// runSIWCOAuthFlow executes the interactive Sign in with ChatGPT (SIWC) OAuth flow
+// using a local loopback callback server and optional manual callback paste.
+func runSIWCOAuthFlow(cfg *config.Config, savedClientID, deviceID string, options *LoginOptions) (*codex.CodexSIWCTokenData, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -147,29 +148,7 @@ func DoSIWCBind(cfg *config.Config, target string, options *LoginOptions) {
 		promptFn = defaultProjectPrompt()
 	}
 
-	authFilePath, errResolve := ResolveSIWCBindPath(cfg, target)
-	if errResolve != nil {
-		log.Errorf("%v", errResolve)
-		return
-	}
-
-	deviceID, errDevice := ensureSIWCDeviceIDFromFile(authFilePath)
-	if errDevice != nil {
-		log.Errorf("siwc-bind: %v", errDevice)
-		return
-	}
-	credentialBytes, errRead := os.ReadFile(authFilePath)
-	if errRead != nil {
-		log.Errorf("siwc-bind: failed to read saved registration: %v", errRead)
-		return
-	}
-	registration := ojson.GetBytes(credentialBytes, "siwc.client_id")
-	if !ojson.ValidBytes(credentialBytes) || (registration.Exists() && registration.Type != ojson.String) {
-		log.Error("siwc-bind: invalid saved registration")
-		return
-	}
-	savedClientID := strings.TrimSpace(registration.Str)
-
+	savedClientID = strings.TrimSpace(savedClientID)
 	callbackPort := codex.SIWCCallbackPort
 	if options.CallbackPort > 0 {
 		callbackPort = options.CallbackPort
@@ -178,46 +157,39 @@ func DoSIWCBind(cfg *config.Config, target string, options *LoginOptions) {
 
 	pkceCodes, errPKCE := codex.GeneratePKCECodes()
 	if errPKCE != nil {
-		log.Errorf("siwc-bind: PKCE generation failed: %v", errPKCE)
-		return
+		return nil, fmt.Errorf("PKCE generation failed: %w", errPKCE)
 	}
 	state, errState := codex.GenerateRandomBase64URL()
 	if errState != nil {
-		log.Errorf("siwc-bind: state generation failed: %v", errState)
-		return
+		return nil, fmt.Errorf("state generation failed: %w", errState)
 	}
 	nonce, errNonce := codex.GenerateRandomBase64URL()
 	if errNonce != nil {
-		log.Errorf("siwc-bind: nonce generation failed: %v", errNonce)
-		return
+		return nil, fmt.Errorf("nonce generation failed: %w", errNonce)
 	}
 
 	oauthServer := codex.NewOAuthServer(callbackPort)
 	if errStart := oauthServer.Start(); errStart != nil {
 		if strings.Contains(errStart.Error(), "already in use") {
-			authErr := codex.NewAuthenticationError(codex.ErrPortInUse, errStart)
-			log.Error(codex.GetUserFriendlyMessage(authErr))
-			os.Exit(codex.ErrPortInUse.Code)
+			return nil, codex.NewAuthenticationError(codex.ErrPortInUse, errStart)
 		}
-		log.Errorf("siwc-bind: failed to start OAuth callback server: %v", errStart)
-		return
+		return nil, fmt.Errorf("failed to start OAuth callback server: %w", errStart)
 	}
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if errStop := oauthServer.Stop(stopCtx); errStop != nil {
-			log.Warnf("siwc-bind: oauth server stop error: %v", errStop)
+			log.Warnf("siwc: oauth server stop error: %v", errStop)
 		}
 	}()
 
-	authSvc := codex.NewCodexAuth(cfg)
+	authSvc := codex.NewCodexAuthWithProxyURL(cfg, strings.TrimSpace(options.ProxyURL))
 	authURL, errURL := authSvc.GenerateSIWCAuthURL(state, nonce, deviceID, redirectURI, pkceCodes)
 	if savedClientID != "" {
 		authURL, errURL = authSvc.GenerateSIWCReauthURL(savedClientID, state, nonce, deviceID, redirectURI, pkceCodes)
 	}
 	if errURL != nil {
-		log.Errorf("siwc-bind: failed to generate authorization URL: %v", errURL)
-		return
+		return nil, fmt.Errorf("failed to generate authorization URL: %w", errURL)
 	}
 
 	if !options.NoBrowser {
@@ -269,8 +241,7 @@ waitForCallback:
 		case result = <-callbackCh:
 			break waitForCallback
 		case errWait := <-callbackErrCh:
-			fmt.Printf("Sign in with ChatGPT authentication failed: %v\n", errWait)
-			return
+			return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: %w", errWait)
 		case <-manualPromptC:
 			manualPromptC = nil
 			if manualPromptTimer != nil {
@@ -280,8 +251,7 @@ waitForCallback:
 			case result = <-callbackCh:
 				break waitForCallback
 			case errWait := <-callbackErrCh:
-				fmt.Printf("Sign in with ChatGPT authentication failed: %v\n", errWait)
-				return
+				return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: %w", errWait)
 			default:
 			}
 			manualInputCh, manualInputErrCh = misc.AsyncPrompt(promptFn, "Paste the callback URL (or press Enter to keep waiting): ")
@@ -291,8 +261,7 @@ waitForCallback:
 			manualInputErrCh = nil
 			parsed, errParse := misc.ParseOAuthCallback(input)
 			if errParse != nil {
-				fmt.Printf("Sign in with ChatGPT authentication failed: %v\n", errParse)
-				return
+				return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: %w", errParse)
 			}
 			if parsed == nil {
 				continue
@@ -306,36 +275,75 @@ waitForCallback:
 			}
 			break waitForCallback
 		case errManual := <-manualInputErrCh:
-			fmt.Printf("Sign in with ChatGPT authentication failed: %v\n", errManual)
-			return
+			return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: %w", errManual)
 		}
 	}
 
 	if result.Error != "" {
 		errOAuth := codex.NewOAuthError(result.Error, manualDescription, http.StatusBadRequest)
-		fmt.Printf("Sign in with ChatGPT authentication failed: %v\n", errOAuth)
-		return
+		return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: %w", errOAuth)
 	}
 	if result.State != state {
-		fmt.Println("Sign in with ChatGPT authentication failed: state mismatch")
-		return
+		return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: state mismatch")
 	}
 	issuedClientID := strings.TrimSpace(result.ClientID)
 	if savedClientID != "" {
 		if issuedClientID != "" && issuedClientID != savedClientID {
-			fmt.Println("Sign in with ChatGPT authentication failed: callback client ID does not match the saved registration")
-			return
+			return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: callback client ID does not match the saved registration")
 		}
 		issuedClientID = savedClientID
 	}
 	if issuedClientID == "" || issuedClientID == codex.SIWCDynamicClientID {
-		fmt.Println("Sign in with ChatGPT authentication failed: callback did not contain an issued client ID")
-		return
+		return nil, fmt.Errorf("Sign in with ChatGPT authentication failed: callback did not contain an issued client ID")
 	}
 
 	siwcData, errExchange := authSvc.ExchangeSIWCCodeForTokens(context.Background(), result.Code, issuedClientID, redirectURI, deviceID, pkceCodes)
 	if errExchange != nil {
-		fmt.Printf("Sign in with ChatGPT token exchange failed: %v\n", errExchange)
+		return nil, fmt.Errorf("Sign in with ChatGPT token exchange failed: %w", errExchange)
+	}
+	return siwcData, nil
+}
+
+// DoSIWCBind runs the OpenAI Sign in with ChatGPT (SIWC) OAuth flow and writes the resulting
+// SIWC credential section and use_siwc=true into the specified Codex credential file.
+func DoSIWCBind(cfg *config.Config, target string, options *LoginOptions) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	if options == nil {
+		options = &LoginOptions{}
+	}
+
+	authFilePath, errResolve := ResolveSIWCBindPath(cfg, target)
+	if errResolve != nil {
+		log.Errorf("%v", errResolve)
+		return
+	}
+
+	deviceID, errDevice := ensureSIWCDeviceIDFromFile(authFilePath)
+	if errDevice != nil {
+		log.Errorf("siwc-bind: %v", errDevice)
+		return
+	}
+	credentialBytes, errRead := os.ReadFile(authFilePath)
+	if errRead != nil {
+		log.Errorf("siwc-bind: failed to read saved registration: %v", errRead)
+		return
+	}
+	registration := ojson.GetBytes(credentialBytes, "siwc.client_id")
+	if !ojson.ValidBytes(credentialBytes) || (registration.Exists() && registration.Type != ojson.String) {
+		log.Error("siwc-bind: invalid saved registration")
+		return
+	}
+	savedClientID := strings.TrimSpace(registration.Str)
+
+	siwcData, errFlow := runSIWCOAuthFlow(cfg, savedClientID, deviceID, options)
+	if errFlow != nil {
+		if authErr, ok := errors.AsType[*codex.AuthenticationError](errFlow); ok && authErr.Type == codex.ErrPortInUse.Type {
+			log.Error(codex.GetUserFriendlyMessage(authErr))
+			os.Exit(codex.ErrPortInUse.Code)
+		}
+		fmt.Printf("%v\n", errFlow)
 		return
 	}
 

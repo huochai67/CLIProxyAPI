@@ -481,6 +481,10 @@ upstream:
     # Experimental full-duplex Codex Responses WebSocket steering (default: false).
     # Keeps one upstream account/model per socket; accepted input is never replayed.
     response-steering: false
+    # Optional upstream model override for Codex remote compaction requests
+    # (/v1/responses/compact and compaction_trigger). Leave empty to keep the
+    # requested model.
+    compaction-model: ""
     # Compress request bodies sent to the ChatGPT Codex backend with zstd,
     # mirroring the official Codex client. Applies only to OAuth credentials
     # targeting https://chatgpt.com/backend-api/codex (API-key credentials,

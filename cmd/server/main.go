@@ -134,6 +134,7 @@ func run() (exitStatus int) {
 	var vertexImport string
 	var vertexImportPrefix string
 	var siwcBind string
+	var siwcLogin bool
 	var configPath string
 	var checkConfig bool
 	var password string
@@ -172,6 +173,7 @@ func run() (exitStatus int) {
 		vertexImport:                &vertexImport,
 		vertexImportPrefix:          &vertexImportPrefix,
 		siwcBind:                    &siwcBind,
+		siwcLogin:                   &siwcLogin,
 		password:                    &password,
 		homeJWT:                     &homeJWT,
 		homeDisableClusterDiscovery: &homeDisableClusterDiscovery,
@@ -657,7 +659,7 @@ func run() (exitStatus int) {
 		ProxyURL:     loginProxyURL,
 	}
 
-	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || xaiLogin || copilotLogin || devinLogin || metaLogin || googleUltraLogin
+	commandMode := vertexImport != "" || siwcBind != "" || siwcLogin || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || xaiLogin || copilotLogin || devinLogin || metaLogin || googleUltraLogin
 	cloudConfigMissing := isCloudDeploy && !configFileExists
 	homeMode := configLoadedFromHome || (cfg != nil && cfg.Home.Enabled)
 	exampleAPIKeySafeMode := shouldEnableExampleAPIKeySafeMode(cfg, commandMode, tuiMode, standalone, cloudConfigMissing, homeMode)
@@ -715,6 +717,9 @@ func run() (exitStatus int) {
 	} else if siwcBind != "" {
 		// Handle Sign in with ChatGPT (SIWC) credential binding
 		cmd.DoSIWCBind(cfg, siwcBind, options)
+	} else if siwcLogin {
+		// Handle standalone Sign in with ChatGPT (SIWC) login
+		cmd.DoSIWCLogin(cfg, options)
 	} else if antigravityLogin {
 		// Handle Antigravity login
 		cmd.DoAntigravityLogin(cfg, options)
@@ -968,6 +973,7 @@ type serverFlagPointers struct {
 	vertexImport                *string
 	vertexImportPrefix          *string
 	siwcBind                    *string
+	siwcLogin                   *bool
 	password                    *string
 	homeJWT                     *string
 	homeDisableClusterDiscovery *bool
@@ -1004,6 +1010,7 @@ func newDiscardServerFlagPointers() *serverFlagPointers {
 		vertexImport:                new(string),
 		vertexImportPrefix:          new(string),
 		siwcBind:                    new(string),
+		siwcLogin:                   new(bool),
 		password:                    new(string),
 		homeJWT:                     new(string),
 		homeDisableClusterDiscovery: new(bool),
@@ -1040,6 +1047,7 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 	fs.StringVar(opts.vertexImport, "vertex-import", "", "Import Vertex service account key JSON file")
 	fs.StringVar(opts.vertexImportPrefix, "vertex-import-prefix", "", "Prefix for Vertex model namespacing (use with -vertex-import)")
 	fs.StringVar(opts.siwcBind, "siwc-bind", "", "Bind Sign in with ChatGPT (SIWC) credentials to a Codex credential file")
+	fs.BoolVar(opts.siwcLogin, "siwc-login", false, "Login to OpenAI Sign in with ChatGPT (SIWC) as a standalone Codex credential")
 	fs.StringVar(opts.password, "password", "", "")
 	fs.StringVar(opts.homeJWT, "home-jwt", "", "Home control plane JWT for mTLS certificate bootstrap and connection")
 	fs.BoolVar(opts.homeDisableClusterDiscovery, "home-disable-cluster-discovery", false, "Disable Home CLUSTER NODES discovery and keep using the configured -home-jwt address")
